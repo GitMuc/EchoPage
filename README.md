@@ -37,6 +37,14 @@ EchoPage/
 
 ## 1. Preparing an Audiobook (`prepare_book.py`)
 
+### Quick Start (from GitHub)
+
+```bash
+git clone https://github.com/GitMuc/EchoPage.git
+cd EchoPage
+pip install faster-whisper lxml av numpy
+```
+
 ### Requirements
 - Python 3.10+
 - `faster-whisper`, `lxml`, `av`, `numpy` (`pip install faster-whisper lxml av numpy`)
@@ -71,12 +79,16 @@ Common options:
 
 ## 2. Hosting & Installing on Mobile
 
-### Hosting on GitHub Pages (optional if using an already-hosted URL)
+### Ready-to-Use Hosted App (No Setup Required)
+You can use the hosted version directly at:
+**https://gitmuc.github.io/EchoPage/**
+
+All imported audiobooks and playback positions stay **100% local on your device** (IndexedDB) — nothing is uploaded to GitHub. You only need to fork/self-host if you want to modify the code or maintain your own independent URL.
+
+### Hosting Your Own Copy on GitHub Pages (optional)
 1. **Fork** this repository to your GitHub account (or push your local copy if you are deploying it for the first time).
 2. In your repository settings, go to **Settings → Pages → Build and deployment → Source: GitHub Actions** (uses `.github/workflows/pages.yml` to publish `pwa/`).
 3. GitHub will generate your HTTPS URL (`https://<username>.github.io/<repo-name>/`).
-
-*(Alternatively, if someone has already published EchoPage on GitHub Pages, you can simply open their HTTPS URL directly.)*
 
 ### Installing on iPhone (iOS Safari)
 1. Open the HTTPS URL in **Safari** on your iPhone.
