@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# EchoPage local outputs & caches
+.whisper_cache.json
+EchoPage_Ready/
+*.zip
+*.m4b
+*.mp3
+*.m4a
+*.epub
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
