@@ -84,6 +84,51 @@
     loadingOverlay.classList.toggle("hidden", !active);
   }
 
+  const AUDIO_CACHE = "echopage-audio-v1";
+
+  function audioCacheUrl(bookId) {
+    return new URL(`./__audio__/${encodeURIComponent(bookId)}`, location.href).href;
+  }
+
+  async function saveAudioToCache(bookId, blob, mime) {
+    if (!("caches" in window)) return false;
+    try {
+      const cache = await caches.open(AUDIO_CACHE);
+      const url = audioCacheUrl(bookId);
+      const typedBlob = blob.type ? blob : blob.slice(0, blob.size, mime || "audio/mp4");
+      const resp = new Response(typedBlob, {
+        headers: {
+          "Content-Type": mime || typedBlob.type || "audio/mp4",
+          "Content-Length": String(typedBlob.size),
+          "Accept-Ranges": "bytes"
+        }
+      });
+      await cache.put(url, resp);
+      return true;
+    } catch (err) {
+      console.warn("Cache API save fallback:", err);
+      return false;
+    }
+  }
+
+  async function hasAudioInCache(bookId) {
+    if (!("caches" in window)) return false;
+    try {
+      const cache = await caches.open(AUDIO_CACHE);
+      return !!(await cache.match(audioCacheUrl(bookId)));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function deleteAudioFromCache(bookId) {
+    if (!("caches" in window)) return;
+    try {
+      const cache = await caches.open(AUDIO_CACHE);
+      await cache.delete(audioCacheUrl(bookId));
+    } catch (_) {}
+  }
+
   function guessAudioMime(name) {
     const lower = name.toLowerCase();
     if (lower.endsWith(".m4b") || lower.endsWith(".m4a")) return "audio/mp4";
@@ -207,6 +252,7 @@
       delBtn.addEventListener("click", async () => {
         if (confirm(`Eliminare "${book.title}" dalla memoria offline?`)) {
           await window.EchoPageDB.deleteBook(book.id);
+          await deleteAudioFromCache(book.id);
           await renderLibrary();
           showToast("Libro rimosso.");
         }
@@ -289,6 +335,7 @@
       segments
     };
 
+    await saveAudioToCache(id, audioBlob, audioMime);
     await window.EchoPageDB.saveBook(bookMeta, bookData);
     await renderLibrary();
     showToast(`"${title}" importato con successo!`);
@@ -356,12 +403,23 @@
       const { meta, data, progress } = full;
       playerBookTitle.textContent = meta.title;
 
-      audioObjectUrl = URL.createObjectURL(data.audioBlob);
+      const mime = data.audioMime || guessAudioMime(data.audioName || "audio.m4b");
+      let useCacheUrl = await hasAudioInCache(meta.id);
+      if (!useCacheUrl && data.audioBlob) {
+        useCacheUrl = await saveAudioToCache(meta.id, data.audioBlob, mime);
+      }
+
+      if (useCacheUrl && navigator.serviceWorker?.controller) {
+        audio.src = audioCacheUrl(meta.id);
+      } else {
+        const safeBlob = data.audioBlob.type ? data.audioBlob : new Blob([data.audioBlob], { type: mime });
+        audioObjectUrl = URL.createObjectURL(safeBlob);
+        audio.src = audioObjectUrl;
+      }
+
       if (meta.coverBlob) {
         coverObjectUrl = URL.createObjectURL(meta.coverBlob);
       }
-
-      audio.src = audioObjectUrl;
       const savedRate = progress.playbackRate || 1.0;
       const savedTime = progress.currentTime || 0;
 
