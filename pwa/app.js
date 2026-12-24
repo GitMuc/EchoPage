@@ -122,10 +122,14 @@
   }
 
   async function deleteAudioFromCache(bookId) {
+    const url = audioCacheUrl(bookId);
+    if (navigator.serviceWorker?.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: "EVICT_AUDIO", url });
+    }
     if (!("caches" in window)) return;
     try {
       const cache = await caches.open(AUDIO_CACHE);
-      await cache.delete(audioCacheUrl(bookId));
+      await cache.delete(url);
     } catch (_) {}
   }
 

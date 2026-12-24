@@ -1,5 +1,7 @@
-const CACHE_NAME = "echopage-shell-v3";
+const CACHE_NAME = "echopage-shell-v4";
 const AUDIO_CACHE = "echopage-audio-v1";
+const MAX_RANGE_CHUNK = 2 * 1024 * 1024; // 2 MB per Range response for instant iOS seeking
+const audioBlobCache = new Map();
 const ASSETS = [
   "./",
   "./index.html",
@@ -33,30 +35,66 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
-async function handleAudioRequest(request) {
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "EVICT_AUDIO" && event.data.url) {
+    audioBlobCache.delete(event.data.url);
+  }
+});
+
+async function getAudioBlob(url) {
+  const mem = audioBlobCache.get(url);
+  if (mem) return mem;
+
   const cache = await caches.open(AUDIO_CACHE);
-  const cached = await cache.match(request.url);
-  if (!cached) {
+  const cached = await cache.match(url);
+  if (!cached) return null;
+
+  const blob = await cached.blob();
+  const contentType = cached.headers.get("Content-Type") || blob.type || "audio/mp4";
+  const entry = { blob, contentType };
+  audioBlobCache.set(url, entry);
+  return entry;
+}
+
+async function handleAudioRequest(request) {
+  const entry = await getAudioBlob(request.url);
+  if (!entry) {
     return new Response("Audio not found", { status: 404 });
   }
 
+  const { blob, contentType } = entry;
+  const total = blob.size;
   const rangeHeader = request.headers.get("range");
   if (!rangeHeader) {
-    return cached;
+    return new Response(blob, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(total),
+        "Accept-Ranges": "bytes"
+      }
+    });
   }
 
-  const blob = await cached.blob();
-  const total = blob.size;
-  const contentType = cached.headers.get("Content-Type") || blob.type || "audio/mp4";
   const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
   if (!match) {
-    return cached;
+    return new Response(blob, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(total),
+        "Accept-Ranges": "bytes"
+      }
+    });
   }
 
   let start = match[1] ? parseInt(match[1], 10) : 0;
-  let end = match[2] ? parseInt(match[2], 10) : total - 1;
+  let end = match[2] ? parseInt(match[2], 10) : Math.min(total - 1, start + MAX_RANGE_CHUNK - 1);
   if (Number.isNaN(start) || start < 0) start = 0;
   if (Number.isNaN(end) || end >= total) end = total - 1;
+  if (end - start + 1 > MAX_RANGE_CHUNK) {
+    end = start + MAX_RANGE_CHUNK - 1;
+  }
   if (start > end || start >= total) {
     return new Response(null, {
       status: 416,
