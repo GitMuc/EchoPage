@@ -158,6 +158,53 @@
     }
   }
 
+  // True se il libro è ancora nel formato precedente (un'unica voce di cache per tutto il file)
+  async function isLegacyAudio(bookId) {
+    if (!("caches" in window)) return false;
+    try {
+      const cache = await caches.open(AUDIO_CACHE);
+      const base = audioCacheUrl(bookId);
+      return !(await cache.match(`${base}__meta`)) && !!(await cache.match(base));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Converte il formato precedente in pezzi, leggendo a flusso: la memoria resta limitata
+  // a pochi MB anche per audiolibri di centinaia di MB.
+  async function migrateLegacyAudio(bookId) {
+    const cache = await caches.open(AUDIO_CACHE);
+    const base = audioCacheUrl(bookId);
+    const legacy = await cache.match(base);
+    if (!legacy || !legacy.body) throw new Error("Voce legacy non trovata");
+    const type = legacy.headers.get("Content-Type") || "audio/mp4";
+    const reader = legacy.body.getReader();
+    let pending = new Uint8Array(0);
+    let size = 0;
+    let idx = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      const merged = new Uint8Array(pending.byteLength + value.byteLength);
+      merged.set(pending, 0);
+      merged.set(value, pending.byteLength);
+      pending = merged;
+      while (pending.byteLength >= AUDIO_PIECE_SIZE) {
+        const piece = pending.slice(0, AUDIO_PIECE_SIZE);
+        pending = pending.slice(AUDIO_PIECE_SIZE);
+        await cache.put(`${base}__p${idx++}`, new Response(piece, { headers: { "Content-Type": type } }));
+      }
+    }
+    if (pending.byteLength > 0 || idx === 0) {
+      await cache.put(`${base}__p${idx++}`, new Response(pending, { headers: { "Content-Type": type } }));
+    }
+    const meta = JSON.stringify({ size, type, pieces: idx });
+    await cache.put(`${base}__meta`, new Response(meta, { headers: { "Content-Type": "application/json" } }));
+    await cache.delete(base);
+    return true;
+  }
+
   async function deleteAudioFromCache(bookId) {
     const url = audioCacheUrl(bookId);
     if (navigator.serviceWorker?.controller) {
@@ -476,6 +523,16 @@
         audioInCache = await saveAudioToCache(meta.id, legacyBlob, mime);
       }
 
+      if (audioInCache && (await isLegacyAudio(meta.id))) {
+        setLoading(true, "Ottimizzazione audio (solo la prima volta)...");
+        try {
+          await migrateLegacyAudio(meta.id);
+        } catch (err) {
+          console.warn("Migrazione audio non riuscita:", err);
+          showToast("Conversione non riuscita: il libro resta nel formato precedente.", 5000);
+        }
+      }
+
       if (audioInCache && navigator.serviceWorker?.controller) {
         audio.src = audioCacheUrl(meta.id);
       } else {
@@ -508,7 +565,10 @@
       btnSpeed.textContent = `${savedRate}x`;
 
       await new Promise((resolve, reject) => {
+        // Senza timeout la schermata di caricamento resterebbe bloccata per sempre
+        let timer = null;
         const cleanup = () => {
+          clearTimeout(timer);
           audio.removeEventListener("loadedmetadata", onLoaded);
           audio.removeEventListener("error", onError);
         };
@@ -520,6 +580,10 @@
           cleanup();
           reject(new Error("Impossibile decodificare il file audio su questo dispositivo."));
         };
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error("L'audio non risponde. Riprova o riavvia l'app."));
+        }, 30000);
         audio.addEventListener("loadedmetadata", onLoaded);
         audio.addEventListener("error", onError);
         audio.load();
@@ -959,6 +1023,10 @@
   }, 1000);
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+  // Chiede al browser di non cancellare la libreria offline sotto pressione di spazio
+  if (navigator.storage?.persist) {
+    navigator.storage.persist().catch(() => {});
   }
   renderLibrary();
 })();

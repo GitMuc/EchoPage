@@ -16,11 +16,45 @@ const ASSETS = [
 ];
 
 self.addEventListener("install", (event) => {
+  // Un asset mancante non deve far fallire l'installazione: gli altri vengono salvati comunque
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.allSettled(
+        ASSETS.map((url) =>
+          fetch(url, { cache: "reload" }).then((resp) => {
+            if (resp.ok) return cache.put(url, resp);
+          })
+        )
+      )
+    )
   );
   self.skipWaiting();
 });
+
+async function staleWhileRevalidate(event) {
+  const req = event.request;
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(req, { ignoreSearch: true });
+  const network = fetch(req).then((resp) => {
+    if (resp && resp.status === 200 && resp.type === "basic") {
+      cache.put(req, resp.clone());
+    }
+    return resp;
+  });
+  if (cached) {
+    event.waitUntil(network.catch(() => {}));
+    return cached;
+  }
+  try {
+    return await network;
+  } catch (_) {
+    if (req.mode === "navigate") {
+      const shell = await cache.match("./index.html", { ignoreSearch: true });
+      if (shell) return shell;
+    }
+    return Response.error();
+  }
+}
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
@@ -178,17 +212,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(handleAudioRequest(event.request));
     return;
   }
-  // Network-first: con rete si ottiene sempre la versione più recente;
-  // offline si ricorre alla copia in cache.
-  event.respondWith(
-    fetch(event.request).then((resp) => {
-      if (resp && resp.status === 200 && resp.type === "basic") {
-        const clone = resp.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-      }
-      return resp;
-    }).catch(() =>
-      caches.match(event.request).then((cached) => cached || caches.match("./index.html"))
-    )
-  );
+  // Stale-while-revalidate: risposta immediata dalla cache (funziona offline e con rete lenta),
+  // mentre in background si scarica la versione nuova per il prossimo avvio.
+  event.respondWith(staleWhileRevalidate(event));
 });
