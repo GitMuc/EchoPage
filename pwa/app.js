@@ -121,6 +121,17 @@
     }
   }
 
+  async function readAudioFromCache(bookId) {
+    if (!("caches" in window)) return null;
+    try {
+      const cache = await caches.open(AUDIO_CACHE);
+      const resp = await cache.match(audioCacheUrl(bookId));
+      return resp ? await resp.blob() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function deleteAudioFromCache(bookId) {
     const url = audioCacheUrl(bookId);
     if (navigator.serviceWorker?.controller) {
@@ -331,15 +342,19 @@
       lastPlayedAt: Date.now()
     };
 
+    // L'audio vive solo nella Cache API (letta dal service worker): niente copia in IndexedDB
+    const cached = await saveAudioToCache(id, audioBlob, audioMime);
+    if (!cached) {
+      throw new Error("Impossibile salvare l'audio nella cache offline.");
+    }
+
     const bookData = {
       id,
-      audioBlob,
       audioMime,
       audioName,
       segments
     };
 
-    await saveAudioToCache(id, audioBlob, audioMime);
     await window.EchoPageDB.saveBook(bookMeta, bookData);
     await renderLibrary();
     showToast(`"${title}" importato con successo!`);
@@ -408,17 +423,29 @@
       playerBookTitle.textContent = meta.title;
 
       const mime = data.audioMime || guessAudioMime(data.audioName || "audio.m4b");
-      let useCacheUrl = await hasAudioInCache(meta.id);
-      if (!useCacheUrl && data.audioBlob) {
-        useCacheUrl = await saveAudioToCache(meta.id, data.audioBlob, mime);
+      // Libri importati con versioni precedenti hanno ancora audioBlob in IndexedDB: li migro in cache
+      const legacyBlob = data.audioBlob || null;
+      let audioInCache = await hasAudioInCache(meta.id);
+      if (!audioInCache && legacyBlob) {
+        audioInCache = await saveAudioToCache(meta.id, legacyBlob, mime);
       }
 
-      if (useCacheUrl && navigator.serviceWorker?.controller) {
+      if (audioInCache && navigator.serviceWorker?.controller) {
         audio.src = audioCacheUrl(meta.id);
       } else {
-        const safeBlob = data.audioBlob.type ? data.audioBlob : new Blob([data.audioBlob], { type: mime });
+        const audioBlob = legacyBlob || (await readAudioFromCache(meta.id));
+        if (!audioBlob) {
+          throw new Error("File audio non trovato. Reimporta il libro.");
+        }
+        const safeBlob = audioBlob.type ? audioBlob : new Blob([audioBlob], { type: mime });
         audioObjectUrl = URL.createObjectURL(safeBlob);
         audio.src = audioObjectUrl;
+      }
+
+      if (audioInCache && legacyBlob) {
+        // Rimuove la copia duplicata da IndexedDB: lo spazio occupato si dimezza
+        const { audioBlob: _dropped, ...rest } = data;
+        await window.EchoPageDB.saveBook(meta, rest);
       }
 
       if (meta.coverBlob) {

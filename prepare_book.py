@@ -205,8 +205,13 @@ def extract_epub_sentences_and_cover(
                 bad.drop_tree()
 
             blocks = doc.xpath("//h1|//h2|//h3|//h4|//h5|//h6|//p|//li|//blockquote")
+            # Solo i blocchi più esterni: evita di ripetere <p> dentro <li>/<blockquote>
+            block_set = set(blocks)
+            outer_blocks = [
+                blk for blk in blocks if not any(anc in block_set for anc in blk.iterancestors())
+            ]
             if blocks:
-                for blk in blocks:
+                for blk in outer_blocks:
                     txt = " ".join(blk.itertext())
                     sentences.extend(split_sentences(txt))
             else:
@@ -290,17 +295,29 @@ def transcribe_audio_chunked(
     chunk_seconds: int = 300,
     max_minutes: float | None = None,
     force: bool = False,
+    total_duration: float | None = None,
 ) -> list[dict[str, Any]]:
-    cache: dict[str, Any] = {"completed_until": 0.0, "segments": [], "model": model_name}
+    # La cache vale solo se corrisponde a file, modello, lingua e chunk attuali
+    cache_key: dict[str, Any] = {
+        "model": model_name,
+        "lang": lang,
+        "chunk_seconds": chunk_seconds,
+        "source": f"{audio_path.name}:{audio_path.stat().st_size}",
+    }
+    cache: dict[str, Any] = {"completed_until": 0.0, "segments": [], **cache_key}
     if not force and cache_path.is_file():
         try:
             loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-            if loaded.get("model") == model_name and isinstance(loaded.get("segments"), list):
+            if all(loaded.get(k) == v for k, v in cache_key.items()) and isinstance(
+                loaded.get("segments"), list
+            ):
                 cache = loaded
                 print(
                     f"[EchoPage] Resuming from cache: {len(cache['segments'])} segments "
                     f"(completed until {cache['completed_until']:.1f}s)"
                 )
+            else:
+                print("[EchoPage] Cache incompatibile (modello/lingua/chunk/file diversi): ricalcolo.")
         except Exception:
             pass
 
@@ -322,13 +339,39 @@ def transcribe_audio_chunked(
     buffer_list: list[np.ndarray] = []
     buffer_samples = 0
     stream_time_sec = 0.0
+    effective_total = (
+        min(total_duration, max_seconds)
+        if (total_duration and max_seconds is not None)
+        else (max_seconds if max_seconds is not None else total_duration)
+    )
+    processed_audio_sec = 0.0
+    processed_wall_sec = 0.0
 
     def process_chunk(audio_arr: np.ndarray, chunk_start: float, chunk_end: float) -> None:
-        nonlocal model, active_device
+        nonlocal model, active_device, processed_audio_sec, processed_wall_sec
         if chunk_end <= completed_until + 0.05:
             return
+        progress_str = ""
+        if effective_total and effective_total > 0:
+            pct = min(100.0, (chunk_start / effective_total) * 100.0)
+            bar_width = 25
+            filled = int(round(bar_width * (pct / 100.0)))
+            bar = "█" * filled + "░" * (bar_width - filled)
+            progress_str = f"[{bar}] {pct:5.1f}%"
+            if processed_audio_sec > 0:
+                rate = processed_wall_sec / processed_audio_sec
+                remaining_sec = max(0.0, effective_total - chunk_start) * rate
+                eta_min = int(remaining_sec // 60)
+                eta_sec = int(remaining_sec % 60)
+                finish_time = time.strftime("%H:%M", time.localtime(time.time() + remaining_sec))
+                progress_str += f" | ETA: {eta_min}m {eta_sec:02d}s (~{finish_time})"
+            else:
+                progress_str += " | ETA: calcolo..."
+        else:
+            progress_str = f"{chunk_start / 60:.1f}m -> {chunk_end / 60:.1f}m"
         print(
-            f"[EchoPage] Transcribing {chunk_start / 60:.1f}m -> {chunk_end / 60:.1f}m ...",
+            f"\r[EchoPage] {progress_str} ({chunk_start / 60:.1f}m/{(effective_total or 0) / 60:.1f}m)   ",
+            end="",
             flush=True,
         )
         t0 = time.time()
@@ -382,10 +425,24 @@ def transcribe_audio_chunked(
         cache["completed_until"] = round(chunk_end, 3)
         cache["segments"] = segments
         cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
-        print(
-            f"           Done in {time.time() - t0:.1f}s (total segments: {len(segments)})",
-            flush=True,
-        )
+        elapsed = time.time() - t0
+        processed_audio_sec += max(0.0, chunk_end - chunk_start)
+        processed_wall_sec += elapsed
+        if effective_total and effective_total > 0:
+            pct_done = min(100.0, (chunk_end / effective_total) * 100.0)
+            bar_width = 25
+            filled_done = int(round(bar_width * (pct_done / 100.0)))
+            bar_done = "█" * filled_done + "░" * (bar_width - filled_done)
+            rate = processed_wall_sec / processed_audio_sec if processed_audio_sec > 0 else 0.0
+            remaining_sec = max(0.0, effective_total - chunk_end) * rate
+            eta_min = int(remaining_sec // 60)
+            eta_sec = int(remaining_sec % 60)
+            finish_time = time.strftime("%H:%M", time.localtime(time.time() + remaining_sec))
+            print(
+                f"\r[EchoPage] [{bar_done}] {pct_done:5.1f}% | ETA: {eta_min}m {eta_sec:02d}s (~{finish_time}) | segs: {len(segments)}   ",
+                end="",
+                flush=True,
+            )
 
     with av.open(str(audio_path)) as container:
         for frame in container.decode(audio=0):
@@ -429,6 +486,7 @@ def transcribe_audio_chunked(
                 chunk_end = stream_time_sec + (len(tail) / sample_rate)
                 process_chunk(tail, chunk_start, chunk_end)
 
+    print("", flush=True)
     return segments
 
 
@@ -727,6 +785,7 @@ def main() -> int:
         chunk_seconds=args.chunk_seconds,
         max_minutes=args.max_minutes,
         force=args.force,
+        total_duration=duration,
     )
 
     if epub_sentences:
