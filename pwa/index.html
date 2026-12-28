@@ -68,6 +68,7 @@
       </div>
       <div class="player-header-actions">
         <button id="btnSpeed" class="pill-btn" aria-label="Velocità di riproduzione">1.0x</button>
+        <button id="btnSleep" class="pill-btn" aria-label="Timer di spegnimento">⏾</button>
         <button id="btnChapters" class="icon-btn" aria-label="Lista capitoli">☰</button>
       </div>
     </header>
@@ -107,6 +108,25 @@
         <button id="btnCloseChapters" class="icon-btn" aria-label="Chiudi">✕</button>
       </div>
       <div id="chaptersList" class="chapters-list"></div>
+    </div>
+  </div>
+
+  <!-- SLEEP TIMER -->
+  <div id="sleepModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sleepModalTitle">
+    <div class="modal-backdrop" id="sleepBackdrop"></div>
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="sleepModalTitle">Timer di spegnimento</h3>
+        <button id="btnCloseSleep" class="icon-btn" aria-label="Chiudi">✕</button>
+      </div>
+      <div id="sleepOptions" class="chapters-list">
+        <button class="chapter-row" data-sleep="15"><span>15 minuti</span></button>
+        <button class="chapter-row" data-sleep="30"><span>30 minuti</span></button>
+        <button class="chapter-row" data-sleep="45"><span>45 minuti</span></button>
+        <button class="chapter-row" data-sleep="60"><span>60 minuti</span></button>
+        <button class="chapter-row" data-sleep="chapter"><span>Fine del capitolo</span></button>
+        <button class="chapter-row" data-sleep="off"><span>Disattiva timer</span></button>
+      </div>
     </div>
   </div>
 

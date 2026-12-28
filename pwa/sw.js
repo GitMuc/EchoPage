@@ -56,7 +56,64 @@ async function getAudioBlob(url) {
   return entry;
 }
 
+// Formato a pezzi (import recenti): ogni richiesta legge solo il pezzo che serve,
+// così il service worker non carica mai l'intero audio in memoria.
+const PIECE_SIZE = 2 * 1024 * 1024; // deve coincidere con AUDIO_PIECE_SIZE in app.js
+
+function parseRange(header, size) {
+  let start = 0;
+  let end = size - 1;
+  const m = header ? /bytes=(\d*)-(\d*)/.exec(header) : null;
+  if (m) {
+    if (m[1] === "" && m[2] !== "") {
+      start = Math.max(0, size - parseInt(m[2], 10));
+    } else {
+      if (m[1] !== "") start = parseInt(m[1], 10);
+      if (m[2] !== "") end = Math.min(size - 1, parseInt(m[2], 10));
+    }
+  }
+  if (size <= 0 || start < 0 || start >= size || start > end) return null;
+  return { start, end };
+}
+
+async function handlePiecewiseAudio(request, cache, base, meta) {
+  const range = parseRange(request.headers.get("range"), meta.size);
+  if (!range) {
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${meta.size}` } });
+  }
+  const idx = Math.floor(range.start / PIECE_SIZE);
+  const pieceStart = idx * PIECE_SIZE;
+  const end = Math.min(range.end, pieceStart + PIECE_SIZE - 1);
+  const pieceResp = await cache.match(`${base}__p${idx}`);
+  if (!pieceResp) {
+    return new Response("Audio piece missing", { status: 404 });
+  }
+  const piece = await pieceResp.blob();
+  const sliced = piece.slice(range.start - pieceStart, end - pieceStart + 1, meta.type);
+  return new Response(sliced, {
+    status: 206,
+    statusText: "Partial Content",
+    headers: {
+      "Content-Type": meta.type,
+      "Content-Length": String(sliced.size),
+      "Content-Range": `bytes ${range.start}-${end}/${meta.size}`,
+      "Accept-Ranges": "bytes"
+    }
+  });
+}
+
 async function handleAudioRequest(request) {
+  const base = request.url;
+  const cache = await caches.open(AUDIO_CACHE);
+  const metaResp = await cache.match(`${base}__meta`);
+  if (metaResp) {
+    return handlePiecewiseAudio(request, cache, base, await metaResp.json());
+  }
+  return handleLegacyAudioRequest(request);
+}
+
+// Formato legacy: intero file in una sola voce di cache (import precedenti)
+async function handleLegacyAudioRequest(request) {
   const entry = await getAudioBlob(request.url);
   if (!entry) {
     return new Response("Audio not found", { status: 404 });

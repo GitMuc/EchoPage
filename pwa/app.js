@@ -22,6 +22,11 @@
   const playerChapterTitle = document.getElementById("playerChapterTitle");
   const btnSpeed = document.getElementById("btnSpeed");
   const btnChapters = document.getElementById("btnChapters");
+  const btnSleep = document.getElementById("btnSleep");
+  const sleepModal = document.getElementById("sleepModal");
+  const sleepBackdrop = document.getElementById("sleepBackdrop");
+  const btnCloseSleep = document.getElementById("btnCloseSleep");
+  const sleepOptions = document.getElementById("sleepOptions");
 
   const textContainer = document.getElementById("textContainer");
   const chapterHeading = document.getElementById("chapterHeading");
@@ -56,6 +61,8 @@
   let autoScroll = true;
   let programmaticScroll = false;
   let isSeekingSlider = false;
+  let audioRetried = false;
+  let sleepTimer = null; // { mode: "minutes", endAt } oppure { mode: "chapter", stopAt }
   let lastSaveTs = 0;
   let toastTimer = null;
   const coverUrlCache = new Map();
@@ -90,23 +97,29 @@
     return new URL(`./__audio__/${encodeURIComponent(bookId)}`, location.href).href;
   }
 
+  // Audio salvato a pezzi da 2 MB (stessa costante PIECE_SIZE in sw.js):
+  // il service worker legge solo il pezzo richiesto, senza caricare tutto il file.
+  const AUDIO_PIECE_SIZE = 2 * 1024 * 1024;
+
   async function saveAudioToCache(bookId, blob, mime) {
     if (!("caches" in window)) return false;
+    const type = mime || blob.type || "audio/mp4";
     try {
       const cache = await caches.open(AUDIO_CACHE);
-      const url = audioCacheUrl(bookId);
-      const typedBlob = blob.type ? blob : blob.slice(0, blob.size, mime || "audio/mp4");
-      const resp = new Response(typedBlob, {
-        headers: {
-          "Content-Type": mime || typedBlob.type || "audio/mp4",
-          "Content-Length": String(typedBlob.size),
-          "Accept-Ranges": "bytes"
-        }
-      });
-      await cache.put(url, resp);
+      const base = audioCacheUrl(bookId);
+      const pieces = Math.max(1, Math.ceil(blob.size / AUDIO_PIECE_SIZE));
+      for (let i = 0; i < pieces; i++) {
+        const end = Math.min(blob.size, (i + 1) * AUDIO_PIECE_SIZE);
+        const part = blob.slice(i * AUDIO_PIECE_SIZE, end, type);
+        await cache.put(`${base}__p${i}`, new Response(part, { headers: { "Content-Type": type } }));
+      }
+      // I metadati vanno scritti per ultimi: senza di essi il libro non risulta completo
+      const meta = JSON.stringify({ size: blob.size, type, pieces });
+      await cache.put(`${base}__meta`, new Response(meta, { headers: { "Content-Type": "application/json" } }));
       return true;
     } catch (err) {
-      console.warn("Cache API save fallback:", err);
+      console.warn("Cache API save failed:", err);
+      await deleteAudioFromCache(bookId);
       return false;
     }
   }
@@ -115,7 +128,8 @@
     if (!("caches" in window)) return false;
     try {
       const cache = await caches.open(AUDIO_CACHE);
-      return !!(await cache.match(audioCacheUrl(bookId)));
+      const base = audioCacheUrl(bookId);
+      return !!(await cache.match(`${base}__meta`)) || !!(await cache.match(base));
     } catch (_) {
       return false;
     }
@@ -125,7 +139,19 @@
     if (!("caches" in window)) return null;
     try {
       const cache = await caches.open(AUDIO_CACHE);
-      const resp = await cache.match(audioCacheUrl(bookId));
+      const base = audioCacheUrl(bookId);
+      const metaResp = await cache.match(`${base}__meta`);
+      if (metaResp) {
+        const meta = await metaResp.json();
+        const parts = [];
+        for (let i = 0; i < meta.pieces; i++) {
+          const piece = await cache.match(`${base}__p${i}`);
+          if (!piece) return null;
+          parts.push(await piece.blob());
+        }
+        return new Blob(parts, { type: meta.type });
+      }
+      const resp = await cache.match(base);
       return resp ? await resp.blob() : null;
     } catch (_) {
       return null;
@@ -140,7 +166,9 @@
     if (!("caches" in window)) return;
     try {
       const cache = await caches.open(AUDIO_CACHE);
-      await cache.delete(url);
+      const keys = await cache.keys();
+      const own = keys.filter((r) => r.url === url || r.url.startsWith(`${url}__`));
+      await Promise.all(own.map((r) => cache.delete(r)));
     } catch (_) {}
   }
 
@@ -153,6 +181,21 @@
     if (lower.endsWith(".aac")) return "audio/aac";
     if (lower.endsWith(".flac")) return "audio/flac";
     return "audio/mp4";
+  }
+
+  // Posizione salvata anche in localStorage (scrittura sincrona: non si perde se iOS sospende l'app)
+  function savePosLocal(bookId, time, rate) {
+    try {
+      localStorage.setItem(`echopage-pos:${bookId}`, JSON.stringify({ t: time, rate, ts: Date.now() }));
+    } catch (_) {}
+  }
+
+  function loadPosLocal(bookId) {
+    try {
+      return JSON.parse(localStorage.getItem(`echopage-pos:${bookId}`) || "null");
+    } catch (_) {
+      return null;
+    }
   }
 
   function makeBookId(title, duration) {
@@ -239,7 +282,10 @@
       author.textContent = book.author || "Audiolibro";
 
       const dur = book.duration || 0;
-      const pos = book.progress?.currentTime || 0;
+      const localPos = loadPosLocal(book.id);
+      const pos = localPos && localPos.ts > (book.progress?.updatedAt || 0)
+        ? localPos.t || 0
+        : book.progress?.currentTime || 0;
       const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
 
       const track = document.createElement("div");
@@ -452,7 +498,11 @@
         coverObjectUrl = URL.createObjectURL(meta.coverBlob);
       }
       const savedRate = progress.playbackRate || 1.0;
-      const savedTime = progress.currentTime || 0;
+      const localPos = loadPosLocal(meta.id);
+      const savedTime = localPos && localPos.ts > (progress.updatedAt || 0)
+        ? localPos.t || 0
+        : progress.currentTime || 0;
+      audioRetried = false;
 
       audio.playbackRate = savedRate;
       btnSpeed.textContent = `${savedRate}x`;
@@ -595,6 +645,7 @@
 
   function persistProgress(force = false) {
     if (!currentBook) return;
+    savePosLocal(currentBook.meta.id, audio.currentTime, audio.playbackRate);
     const now = Date.now();
     if (!force && now - lastSaveTs < 3000) return;
     lastSaveTs = now;
@@ -650,7 +701,7 @@
     safeHandler("nexttrack", () => jumpChapter(1));
     safeHandler("seekto", (d) => {
       if (typeof d.seekTime === "number") {
-        audio.currentTime = d.seekTime;
+        seekTo(d.seekTime);
         updateUIForTime(audio.currentTime, true);
         persistProgress(true);
       }
@@ -658,10 +709,17 @@
   }
 
   // Controls
+  // Seek che mantiene la riproduzione: su iOS il seek può fermare l'audio
+  function seekTo(time) {
+    const wasPlaying = !audio.paused;
+    audio.currentTime = time;
+    if (wasPlaying) audio.play().catch(() => {});
+  }
+
   function skipSeconds(delta) {
     const dur = Number.isFinite(audio.duration) ? audio.duration : currentBook?.meta.duration || 0;
     const next = Math.max(0, Math.min(dur, audio.currentTime + delta));
-    audio.currentTime = next;
+    seekTo(next);
     updateUIForTime(next, true);
     persistProgress(true);
   }
@@ -674,7 +732,7 @@
     let targetIdx = idx;
     if (delta < 0) {
       if (audio.currentTime - chapters[idx].start > 3.5 || idx === 0) {
-        audio.currentTime = chapters[idx].start;
+        seekTo(chapters[idx].start);
         updateUIForTime(audio.currentTime, true);
         persistProgress(true);
         return;
@@ -683,7 +741,7 @@
     } else {
       targetIdx = Math.min(chapters.length - 1, idx + 1);
     }
-    audio.currentTime = chapters[targetIdx].start;
+    seekTo(chapters[targetIdx].start);
     autoScroll = true;
     btnResumeScroll.classList.add("hidden");
     updateUIForTime(audio.currentTime, true);
@@ -723,7 +781,7 @@
   });
   seekSlider.addEventListener("change", () => {
     isSeekingSlider = false;
-    audio.currentTime = Number(seekSlider.value);
+    seekTo(Number(seekSlider.value));
     updateUIForTime(audio.currentTime, true);
     persistProgress(true);
   });
@@ -808,6 +866,18 @@
   audio.addEventListener("timeupdate", () => {
     updateUIForTime(audio.currentTime, false);
     persistProgress(false);
+    checkSleepTimer();
+  });
+  // Un errore a metà riproduzione (es. pezzo non letto) ritenta una volta dalla stessa posizione
+  audio.addEventListener("error", () => {
+    if (!currentBook || audioRetried || !audio.src) return;
+    audioRetried = true;
+    const resumeAt = audio.currentTime || 0;
+    const wasPlaying = !audio.paused;
+    showToast("Errore audio: riprovo...");
+    audio.addEventListener("loadedmetadata", () => { audio.currentTime = resumeAt; }, { once: true });
+    audio.load();
+    if (wasPlaying) audio.play().catch(() => {});
   });
   audio.addEventListener("seeked", () => persistProgress(true));
   audio.addEventListener("ended", () => {
@@ -820,7 +890,73 @@
   });
   window.addEventListener("pagehide", () => persistProgress(true));
 
+  // Timer di spegnimento: minuti o fine capitolo.
+  // Su iOS il volume non è modificabile da JS, quindi lo stop è immediato (niente dissolvenza).
+  function sleepButtonLabel() {
+    if (!sleepTimer) return "⏾";
+    if (sleepTimer.mode === "chapter") return "⏾ fine cap.";
+    return `⏾ ${formatTime((sleepTimer.endAt - Date.now()) / 1000)}`;
+  }
+
+  function updateSleepButton() {
+    btnSleep.textContent = sleepButtonLabel();
+    btnSleep.classList.toggle("active", !!sleepTimer);
+  }
+
+  function checkSleepTimer() {
+    if (!sleepTimer) return;
+    const done = sleepTimer.mode === "minutes"
+      ? Date.now() >= sleepTimer.endAt
+      : audio.currentTime >= sleepTimer.stopAt - 0.3;
+    if (!done) return;
+    sleepTimer = null;
+    audio.pause();
+    persistProgress(true);
+    updateSleepButton();
+    showToast("Timer: riproduzione fermata.");
+  }
+
+  function setSleepTimer(option) {
+    if (option === "chapter") {
+      const chapters = currentBook?.meta.chapters || [];
+      const ch = chapters[findChapterIndex(chapters, audio.currentTime)];
+      if (!ch) {
+        showToast("Nessun capitolo disponibile.");
+        return;
+      }
+      sleepTimer = { mode: "chapter", stopAt: ch.end };
+    } else if (option === "off") {
+      sleepTimer = null;
+    } else {
+      sleepTimer = { mode: "minutes", endAt: Date.now() + Number(option) * 60000 };
+    }
+    updateSleepButton();
+    closeSleepModal();
+    showToast(sleepTimer ? "Timer di spegnimento impostato." : "Timer disattivato.");
+  }
+
+  function openSleepModal() {
+    if (!currentBook) return;
+    sleepModal.classList.remove("hidden");
+  }
+
+  function closeSleepModal() {
+    sleepModal.classList.add("hidden");
+  }
+
+  btnSleep.addEventListener("click", openSleepModal);
+  btnCloseSleep.addEventListener("click", closeSleepModal);
+  sleepBackdrop.addEventListener("click", closeSleepModal);
+  sleepOptions.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-sleep]");
+    if (btn) setSleepTimer(btn.dataset.sleep);
+  });
+
   // Init
+  setInterval(() => {
+    checkSleepTimer();
+    updateSleepButton();
+  }, 1000);
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
