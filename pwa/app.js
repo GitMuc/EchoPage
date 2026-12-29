@@ -911,6 +911,38 @@
     await renderLibrary();
   });
 
+  // Diagnostica: controlla una volta per sessione che arrivi segnale audio.
+  // Usa audio.captureStream() (copia del flusso, non cambia l'uscita). Non disponibile su iOS Safari.
+  let audioDiagDone = false;
+  function runAudioDiagnostic() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (audioDiagDone || !AC || typeof audio.captureStream !== "function") return;
+    audioDiagDone = true;
+    try {
+      const ctx = new AC();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      ctx.createMediaStreamSource(audio.captureStream()).connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+      let peak = 0;
+      const sampler = setInterval(() => {
+        analyser.getFloatTimeDomainData(buf);
+        for (const v of buf) peak = Math.max(peak, Math.abs(v));
+      }, 250);
+      setTimeout(() => {
+        clearInterval(sampler);
+        const running = ctx.state === "running";
+        ctx.close().catch(() => {});
+        console.info(`Diagnostica audio: picco ${peak.toFixed(4)}, contesto ${running ? "attivo" : "sospeso"}`);
+        if (running && !audio.paused && peak < 0.0005) {
+          showToast("Nessun suono rilevato: controlla interruttore silenzioso, volume e uscita audio (Bluetooth).", 6000);
+        }
+      }, 3000);
+    } catch (err) {
+      console.warn("Diagnostica audio non disponibile:", err);
+    }
+  }
+
   // Audio Events
   audio.addEventListener("play", () => {
     if (currentBook && currentBook.progress?.playbackRate) {
@@ -921,6 +953,7 @@
     }
     updatePlayButton();
     if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+    runAudioDiagnostic();
   });
   audio.addEventListener("pause", () => {
     updatePlayButton();
