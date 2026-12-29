@@ -309,7 +309,7 @@
       const img = document.createElement("img");
       img.className = "book-cover";
       img.alt = book.title;
-      if (book.coverBlob) {
+      if (book.coverBlob && book.coverBlob.size > 0) {
         const url = URL.createObjectURL(book.coverBlob);
         coverUrlCache.set(book.id, url);
         img.src = url;
@@ -406,7 +406,9 @@
       setLoading(true, "Lettura copertina...");
       const cLower = coverEntry.name.toLowerCase();
       const coverMime = cLower.endsWith(".png") ? "image/png" : cLower.endsWith(".webp") ? "image/webp" : "image/jpeg";
-      coverBlob = await coverEntry.getBlob(coverMime);
+      // Copia in memoria: getBlob() può restituire un slice del File originale, che dopo il riavvio su iOS non è più leggibile
+      const coverRaw = await coverEntry.getBlob(coverMime);
+      coverBlob = new Blob([await coverRaw.arrayBuffer()], { type: coverMime });
     }
 
     setLoading(true, "Salvataggio audio offline (può richiedere qualche secondo)...");
